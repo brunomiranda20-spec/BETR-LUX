@@ -38,7 +38,11 @@ import dateutil.tz
 import base64
 from mimetypes import guess_type
 from sympy import to_dnf
-from openai import AzureOpenAI
+import base64
+import json
+from types import SimpleNamespace
+from google import genai
+from google.genai import types
 
 
 def open_file(path, filename, mode, encoding=None):
@@ -63,8 +67,8 @@ def get_new_filename():
     return datetime.datetime.now(dateutil.tz.tzlocal()).strftime("%Y_%m_%d__%H_%M_%S")
 
 def goal_transfer_ls_set(goal):
-    """ 
-    Changes goal to follow format rules to make comparison between LLM answers possible to automate 
+    """
+    Changes goal to follow format rules to make comparison between LLM answers possible to automate
     From LLM-OBTEA paper
     """
     goal_dnf = str(to_dnf(goal, simplify=True, force=True))
@@ -109,7 +113,9 @@ def compile_prompt(file_path, experiment, scene, instruction, verbose):
     return prompt
 
 def get_price(input_tokens, output_tokens, model_name):
-    """ Returns openai price depending on tokens and model """
+    """Gemini pricing depends on the current Google plan; do not invent a cost."""
+    if model_name and model_name.startswith("gemini-"):
+        return None
     if model_name == "gpt-3.5-turbo-1106" or model_name == "gpt-35-turbo-16k":
         return (input_tokens * 0.001 + output_tokens * 0.002) / 1000
     elif model_name == "gpt-4" or model_name == "gpt-4-1106-Preview" or \
@@ -119,10 +125,11 @@ def get_price(input_tokens, output_tokens, model_name):
         return (input_tokens * 0.06 + output_tokens * 0.12) / 1000
     else:
         print('Pricing unknown because model is not known.')
+        return None
 
 def local_image_to_data_url(image_path):
     """
-    Function to encode a local image into data URL 
+    Function to encode a local image into data URL
     """
     # Guess the MIME type of the image based on the file extension
     mime_type, _ = guess_type(image_path)
@@ -136,7 +143,90 @@ def local_image_to_data_url(image_path):
     # Construct the data URL
     return f"data:{mime_type};base64,{base64_encoded_data}"
 
-def get_scene_description(client, image_path, save_path, model="gpt-4o", verbose=False, task=None):
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
+class _GeminiChatCompletions:
+    """Small compatibility layer for the OpenAI chat.completions interface."""
+
+    def __init__(self, client):
+        self._client = client
+
+    def create(self, model=None, temperature=0.1, top_p=0.1, messages=None, **kwargs):
+        contents = []
+        for message in messages or []:
+            role = message.get("role", "user")
+            gemini_role = "model" if role == "assistant" else "user"
+            content = message.get("content", "")
+            parts = []
+
+            if isinstance(content, str):
+                parts.append(content)
+            elif isinstance(content, list):
+                for item in content:
+                    if item.get("type") == "text":
+                        parts.append(item.get("text", ""))
+                    elif item.get("type") == "image_url":
+                        image_url = item.get("image_url", {}).get("url", "")
+                        if image_url.startswith("data:") and ";base64," in image_url:
+                            header, encoded = image_url.split(";base64,", 1)
+                            mime_type = header[5:]
+                            parts.append(types.Part.from_bytes(
+                                data=base64.b64decode(encoded),
+                                mime_type=mime_type
+                            ))
+                        else:
+                            raise ValueError(
+                                "O adaptador Gemini aceita imagens locais em data URL base64."
+                            )
+            else:
+                parts.append(str(content))
+
+            if parts:
+                contents.append(types.Content(role=gemini_role, parts=[
+                    part if not isinstance(part, str) else types.Part.from_text(text=part)
+                    for part in parts
+                ]))
+
+        response = self._client.models.generate_content(
+            model=model or GEMINI_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                temperature=temperature,
+                top_p=top_p
+            )
+        )
+
+        usage = response.usage_metadata
+        prompt_tokens = getattr(usage, "prompt_token_count", 0) or 0
+        completion_tokens = getattr(usage, "candidates_token_count", 0) or 0
+
+        return SimpleNamespace(
+            model=getattr(response, "model_version", None) or model or GEMINI_MODEL,
+            choices=[SimpleNamespace(
+                message=SimpleNamespace(content=response.text or "")
+            )],
+            usage=SimpleNamespace(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens
+            )
+        )
+
+
+class _GeminiChat:
+    def __init__(self, client):
+        self.completions = _GeminiChatCompletions(client)
+
+
+class GeminiClient:
+    """Expose the subset of the Azure/OpenAI client used by this project."""
+
+    def __init__(self):
+        self._client = genai.Client()
+        self.chat = _GeminiChat(self._client)
+
+
+def get_scene_description(client, image_path, save_path, model=GEMINI_MODEL, verbose=False, task=None):
     """ Gets scene description from an image"""
     data_url = local_image_to_data_url(image_path)
 
@@ -172,16 +262,11 @@ def get_scene_description(client, image_path, save_path, model="gpt-4o", verbose
     return completion.choices[0].message.content
 
 def get_gpt_client():
-    """ 
-    Returns the open ai gpt client
-    gets the API Key from environment variable AZURE_OPENAI_API_KEY
     """
-    return AzureOpenAI(
-        # https://learn.microsoft.com/en-us/azure/ai-services/openai/reference#rest-api-versioning
-        api_version="2023-09-01-preview",
-        # https://learn.microsoft.com/en-us/azure/cognitive-services/openai/how-to/create-resource?pivots=web-portal#create-a-resource
-        azure_endpoint="https://rda6-prj12683-nm.openai.azure.com" #azure_endpoint="https://example-endpoint.openai.azure.com",
-    )
+    Returns the Gemini client.
+    Reads GEMINI_API_KEY from the environment.
+    """
+    return GeminiClient()
 
 def get_completion(client, path, experiment, prompt, saved_completion, verbose):
     """ Gets completion of the prompt from either saved logs or asking gpt """
@@ -196,20 +281,20 @@ def get_completion(client, path, experiment, prompt, saved_completion, verbose):
         price = get_price(completion.usage.prompt_tokens,
                            completion.usage.completion_tokens,
                            completion.model)
-        print(f"This prompt cost: {price:f} $")
+        if price is None:
+            print("Prompt cost not calculated for Gemini.")
+        else:
+            print(f"This prompt cost: {price:f} $")
         print(completion.choices[0].message.content)
 
     return completion
 
 def run_gpt(client, path, experiment, prompt):
-    """ 
-    Executes a gpt prompt and saves the results and logs 
-    Available models are: # gpt-35-turbo-16k, gpt-4-32k, gpt-3.5-turbo-1106, 
-    gpt-4-1106-Preview, gpt-4-1106-vision-preview 
-    see: https://platform.openai.com/docs/models
+    """
+    Executes a prompt with Gemini and saves the results and logs.
     """
     completion = client.chat.completions.create(
-            model="gpt-4-1106-Preview",
+            model=GEMINI_MODEL,
             temperature=0.1,
             top_p=0.1,
             messages=[
