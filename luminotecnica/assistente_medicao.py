@@ -15,29 +15,29 @@ def escolher_opcao(titulo, opcoes):
 
 
 def ler_medicoes(grupo, quantidade):
+    print(f"\nOrigem das medicoes do grupo {grupo}:")
+    print("1 - Entrada manual")
+    print("2 - Sensor ROS 2")
+    origem = input("Escolha a origem: ").strip()
+    if origem == "2":
+        from luminotecnica.ros2_bridge import coletar_medicoes
+        valores = coletar_medicoes(quantidade)
+        print(f"Medicoes recebidas: {valores}")
+        return valores
     valores = []
-
     print(f"\nInforme as medicoes do grupo {grupo}:")
-
     for i in range(1, quantidade + 1):
         while True:
             try:
-                valor = float(
-                    input(f"{grupo}{i} (lux): ").replace(",", ".")
-                )
-
+                valor = float(input(f"{grupo}{i} (lux): ").replace(",", "."))
                 if valor < 0:
                     print("O valor nao pode ser negativo.")
                     continue
-
                 valores.append(valor)
                 break
-
             except ValueError:
                 print("Digite um numero valido.")
-
     return valores
-
 
 def ler_inteiro(mensagem, minimo):
     while True:

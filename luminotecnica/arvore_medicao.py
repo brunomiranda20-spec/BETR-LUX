@@ -112,6 +112,31 @@ class ApresentarRelatorio(py_trees.behaviour.Behaviour):
         return py_trees.common.Status.SUCCESS
 
 
+
+class ExibirMapa(py_trees.behaviour.Behaviour):
+    def __init__(self, dados):
+        super().__init__("Mapa de iluminancia")
+        self.dados = dados
+
+    def update(self):
+        if self.dados["metodo"] != "1":
+            print("\nMapa 2D disponivel para o metodo de 18 pontos.")
+            return py_trees.common.Status.SUCCESS
+
+        try:
+            from luminotecnica.mapa_iluminancia import gerar_mapa_iluminancia
+
+            d = self.dados["medicoes"]
+            valores = d["R"] + d["Q"] + d["T"] + d["P"]
+
+            gerar_mapa_iluminancia(valores)
+
+            return py_trees.common.Status.SUCCESS
+
+        except Exception as erro:
+            print("Nao foi possivel gerar o mapa:", erro)
+            return py_trees.common.Status.FAILURE
+
 def criar_arvore_medicao(dados):
     raiz = py_trees.composites.Sequence(
         name="Fluxo principal BETR-LUX",
@@ -122,7 +147,9 @@ def criar_arvore_medicao(dados):
         VerificarDados(dados),
         CalcularResultado(dados),
         AvaliarReferencia(dados),
-        ApresentarRelatorio(dados)
+        ApresentarRelatorio(dados),
+        ExibirMapa(dados)
     ])
 
     return py_trees.trees.BehaviourTree(raiz)
+
